@@ -44,7 +44,8 @@ FLUFF_KEYS = {"overview", "capabilities", "deployment", "history", "manufacturer
 
 
 def norm(name):
-    """Loose equipment-name key so 'ISERMediumLaser (R)' matches 'ER Medium Laser'."""
+    """Loose equipment-name key so crit names match weapon-list names:
+    'ISERMediumLaser (R)' ~ 'ER Medium Laser', 'Autocannon/10' ~ 'AC/10', 'ISLBXAC10' ~ 'LB 10-X AC'."""
     n = name.lower()
     n = re.sub(r"\((r|omni|omnipod|os|t)\)", "", n)
     n = re.sub(r"[^a-z0-9]", "", n)
@@ -52,7 +53,36 @@ def norm(name):
         if n.startswith(prefix) and len(n) > len(prefix) + 2:
             n = n[len(prefix):]
             break
-    return n
+    for prefix in ("an",):  # 'AN' marks armored components in newer files
+        if n.startswith(prefix) and len(n) > 6 and n[2:] in CRIT_SYNONYMS.values():
+            n = n[2:]
+    n = n.replace("autocannon", "ac")
+    n = re.sub(r"^lbxac(\d+)$", r"lb\1xac", n)
+    if n.startswith("prototype"):
+        n = n[len("prototype"):] + "prototype"
+    n = re.sub(r"(cp)?prototype$", "prototype", n)
+    n = re.sub(r"armored$", "", n)
+    n = re.sub(r"^rl(\d+)$", r"rocketlauncher\1", n)
+    n = re.sub(r"^(rocketlauncher\d+|lb\d+xac|ermediumlaser|ersmalllaser|erlargelaser|mediumpulselaser|streaksrm\d)prototype$", r"\1prototype", n)
+    return CRIT_SYNONYMS.get(n, n)
+
+
+# Crit-slot name (normalised) -> weapon-list name (normalised), where MegaMek spells them differently.
+CRIT_SYNONYMS = {
+    "mg": "machinegun", "clmg": "machinegun", "ismg": "machinegun", "lightmg": "lightmachinegun", "heavymg": "heavymachinegun",
+    "mga": "machinegunarray", "lmga": "lightmachinegunarray", "hmga": "heavymachinegunarray",
+    "improvedmediumheavylaser": "improvedheavymediumlaser",
+    "improvedsmallheavylaser": "improvedheavysmalllaser",
+    "improvedlargeheavylaser": "improvedheavylargelaser",
+    "snppc": "snubnoseppc", "laserantimissilesystem": "laserams", "c3masterunit": "c3computermaster",
+    "c3masterboostedsystemunit": "c3boostedsystemmaster", "bpod": "antibattlearmorpodsbpods",
+    "narcbeacon": "narc", "improvednarc": "inarc", "magshotgr": "magshot", "sbgr": "silverbulletgaussrifle",
+    "mektaser": "battlemechtaser", "werppc": "enhancedppc", "hypervelocityac10": "hvac10",
+    "apds": "riscadvancedpointdefensesystem", "streaksrm2os": "streaksrm2", "streaksrm4os": "streaksrm4",
+    "srm6os": "srm6", "srm4os": "srm4", "srm2os": "srm2",
+    "iatm3": "improvedatm3", "iatm6": "improvedatm6", "iatm9": "improvedatm9", "iatm12": "improvedatm12",
+    "mechmortar1": "mechmortar1", "mechmortar2": "mechmortar2",
+}
 
 
 def to_int(s):
@@ -113,35 +143,43 @@ def parse_mtf(text):
     return unit
 
 
-def mark_rear_and_ammo(unit, warnings):
-    """Rear mounting is only marked in crit slots ('Medium Laser (R)'); copy it onto weapons."""
+def assign_slots(unit, warnings):
+    """Links each weapon to the critical slots it occupies (weapon.slots = 1-based indices into
+    crits[location]). Rear mounting is only marked in the crit slots ('Medium Laser (R)'), so
+    weapon.rear is taken from its slots. Rear and front copies of a weapon are matched separately."""
     by_loc = {}
     for w in unit["weapons"]:
         by_loc.setdefault(w["location"], []).append(w)
     for loc, weapons in by_loc.items():
         slots = unit["crits"].get(loc, [])
-        total = Counter(norm(s) for s in slots)
-        rear = Counter(norm(s) for s in slots if "(R)" in s)
-        names = Counter(norm(w["name"]) for w in weapons)
-        for key, rear_slots in rear.items():
-            n = names.get(key, 0)
-            if n == 0:
-                warnings.append(f"{unit.get('chassis')} {unit.get('model')}: rear crit '{key}' in {loc} has no weapon")
-                continue
-            size = max(1, total[key] // n)
-            rear_count = rear_slots // size
-            for w in weapons:
-                if rear_count == 0:
-                    break
-                if norm(w["name"]) == key and not w.get("rear"):
-                    w["rear"] = True
-                    rear_count -= 1
+        taken = set()
+        for rear_pass in (True, False):
+            groups = {}
+            for i, s in enumerate(slots):
+                if ("(R)" in s) == rear_pass:
+                    groups.setdefault(norm(s), []).append(i)
+            for key, indices in groups.items():
+                wanted = [w for w in weapons if norm(w["name"]) == key and "slots" not in w]
+                if not wanted:
+                    continue
+                size = max(1, len(indices) // len(wanted))
+                for n, w in enumerate(wanted):
+                    mine = indices[n * size:(n + 1) * size]
+                    if not mine:
+                        break
+                    w["slots"] = [i + 1 for i in mine]
+                    taken.update(mine)
+                    if rear_pass:
+                        w["rear"] = True
+        for w in weapons:
+            if "slots" not in w:
+                warnings.append(f"{unit.get('chassis')} {unit.get('model')}: no crit slots found for {w['name']} in {loc}")
     for w in unit["weapons"]:
         if "(OS)" in w["name"]:
             w["one_shot"] = True
     unit["ammo"] = [
-        {"name": s.replace("(R)", "").strip(), "location": loc}
-        for loc, slots in unit["crits"].items() for s in slots if "ammo" in s.lower()
+        {"name": s.replace("(R)", "").strip(), "location": loc, "slot": i + 1}
+        for loc, slots in unit["crits"].items() for i, s in enumerate(slots) if "ammo" in s.lower()
     ]
 
 
@@ -160,7 +198,7 @@ def main():
             if not unit.get("chassis"):
                 warnings.append(f"{path}: no chassis, skipped")
                 continue
-            mark_rear_and_ammo(unit, warnings)
+            assign_slots(unit, warnings)
             unit["source_file"] = os.path.relpath(path, src).replace("\\", "/")
             slug = slugify(f"{unit['chassis']} {unit.get('model', '')}")
             base, n = slug, 2
