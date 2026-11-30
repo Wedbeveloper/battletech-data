@@ -175,6 +175,20 @@ def main():
     units.sort(key=lambda u: (u["chassis"], u["model"] or ""))
     with open(os.path.join(out, "index.json"), "w", encoding="utf-8") as fh:
         json.dump({"models": models, "units": units}, fh, ensure_ascii=False, separators=(",", ":"))
+    # Hand-written aliases for codes the TTS roster spells differently (aliases.json).
+    alias_path = os.path.join(out, "aliases.json")
+    if os.path.exists(alias_path):
+        with open(alias_path, encoding="utf-8") as fh:
+            aliases = json.load(fh).get("aliases", {})
+        for key, entry in aliases.items():
+            if entry["slug"] not in used:
+                print(f"  alias {key}: unknown slug {entry['slug']}")
+                continue
+            if key in models and "|" not in key:
+                print(f"  alias {key}: shadows a real model code, skipped")
+                continue
+            models[key] = [entry["slug"]]
+        print(f"{len(aliases)} aliases merged")
     # Lean model-code -> slug map so clients can resolve "AS7-D" without the full index.
     with open(os.path.join(out, "models.json"), "w", encoding="utf-8") as fh:
         json.dump(models, fh, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
